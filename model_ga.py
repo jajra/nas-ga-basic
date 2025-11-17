@@ -69,7 +69,7 @@ class GeneticAlgorithm:
             model = CNN(architecture.genes).to(device)
             criterion = nn.CrossEntropyLoss()
             optimizer = AdamW(model.parameters(), lr=0.001)
-            
+
             # Quick training
             best_acc = 0
             patience = 10
@@ -84,19 +84,17 @@ class GeneticAlgorithm:
                     loss = criterion(outputs, labels)
                     loss.backward()
                     optimizer.step()
-            
+
                 # Evaluation
                 model.eval()
                 correct = 0
-                # total = 0
                 with torch.no_grad():
                     for inputs, labels in val_loader:
                         inputs, labels = inputs.to(device), labels.to(device)
                         outputs = model(inputs)
                         _, predicted = torch.max(outputs.data, 1)
-                        # total += labels.size(0)
                         correct += (predicted == labels).sum().item()
-            
+
                 accuracy = correct / len(val_loader.dataset)
                 if accuracy > best_acc:
                     step = 0
@@ -106,19 +104,35 @@ class GeneticAlgorithm:
                     step += 1
                 if step >= patience:
                     break
-            
-            # Calculate model complexity penalty
-            num_params = sum(p.numel() for p in model.parameters())
-            complexity_penalty = num_params / 1e6  # Normalize
+
+            # Count Conv and FC parameters separately
+            conv_params = 0
+            fc_params = 0
+            for name, param in model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if 'features' in name:
+                    conv_params += param.numel()
+                elif 'classifier' in name:
+                    fc_params += param.numel()
+
+            # Assign weights (lambdas) for penalty
+            lambda_conv = 0.005  # Conv layers are more computationally expensive
+            lambda_fc = 0.001    # FC layers are less expensive
+
+            penalty = lambda_conv * (conv_params / 1e4) + lambda_fc * (fc_params / 1e4)
 
             del model, inputs, outputs, labels
             torch.cuda.empty_cache()
-            
-            # Fitness = accuracy - lambda * complexity
+
+            # Fitness = accuracy - weighted penalty
             architecture.accuracy = best_acc
             architecture.best_epoch = best_epoch
-            architecture.fitness = best_acc - 0.01 * complexity_penalty
-            
+            architecture.fitness = best_acc - penalty
+
+            # Logging for report/logs
+            print(f"Conv params: {conv_params}, FC params: {fc_params}, Penalty: {penalty:.4f}, Fitness: {architecture.fitness:.4f}", flush=True)
+
             return architecture.fitness
             
         except Exception as e:
@@ -128,15 +142,31 @@ class GeneticAlgorithm:
             return 0
     
     def selection(self):
-        """Tournament selection"""
-        tournament_size = 3
+        """Roulette-Wheel selection based on relative fitness"""
+        fitnesses = [arch.fitness for arch in self.population]
+        min_fitness = min(fitnesses)
+        # Shift fitness if any are negative
+        if min_fitness < 0:
+            fitnesses = [f - min_fitness + 1e-6 for f in fitnesses]
+        total_fitness = sum(fitnesses)
+        if total_fitness == 0:
+            probabilities = [1.0 / len(fitnesses)] * len(fitnesses)
+        else:
+            probabilities = [f / total_fitness for f in fitnesses]
+
+        # Logging for report/logs
+        print("Relative fitnesses:", [f"{f:.4f}" for f in fitnesses], flush=True)
+        print("Selection probabilities:", [f"{p:.4f}" for p in probabilities], flush=True)
+
         selected = []
-        
         for _ in range(self.population_size):
-            tournament = random.sample(self.population, tournament_size)
-            winner = max(tournament, key=lambda x: x.fitness)
-            selected.append(winner)
-        
+            r = random.random()
+            acc = 0.0
+            for arch, prob in zip(self.population, probabilities):
+                acc += prob
+                if r <= acc:
+                    selected.append(arch)
+                    break
         return selected
     
     def crossover(self, parent1, parent2):
